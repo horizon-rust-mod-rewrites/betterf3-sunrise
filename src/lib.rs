@@ -13,10 +13,10 @@ mod text;
 use std::sync::{Arc, Mutex};
 
 use mod_api::{
-    self, ClientHost, ClientSetupContext, ClientSetupEvent, ClientTickPostEvent, DrawContext, Flow,
-    GuiLayerPlacement, GuiLayerPreEvent, Hooks, Host, InputKeyEvent, KeyAction, KeyConflictContext,
-    KeyRegistration, ModKeyMappingRef, RegisterGuiLayersEvent, Registrar, RegistrationContext,
-    SettingChangedEvent,
+    self, ClientHost, ClientModifiers, ClientSetupContext, ClientSetupEvent, ClientTickPostEvent,
+    DrawContext, Flow, GuiLayerPlacement, GuiLayerPreEvent, Hooks, Host, InputKeyEvent, KeyAction,
+    KeyConflictContext, KeyRegistration, ModKeyMappingRef, RegisterGuiLayersEvent, Registrar,
+    RegistrationContext, SettingChangedEvent,
 };
 
 use crate::animation::SlideAnimation;
@@ -41,6 +41,10 @@ struct State {
     f3_held: bool,
     /// Tracks whether another key was pressed while F3 was held (F3+A, F3+G, F3+Q, etc.).
     f3_chord_used: bool,
+    /// Guard flag set while injecting a synthetic F3 tap to hide the vanilla debug overlay.
+    suppressing_vanilla_f3: bool,
+    /// Deferred flag if synthetic F3 injection needs to run on the next client tick.
+    pending_hide_vanilla_f3: bool,
 }
 
 #[derive(Default)]
@@ -51,6 +55,26 @@ struct BetterF3Mod {
 impl BetterF3Mod {
     fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
         lock_state(&self.state)
+    }
+
+    /// Injects a synthetic F3 press + release to toggle vanilla's debug overlay back off
+    /// without re-triggering BetterF3's own `input_key` toggle logic.
+    fn hide_vanilla_debug_overlay(&self, host: &mut dyn ClientHost) -> bool {
+        if !host.debug_overlay_visible() {
+            return true;
+        }
+        {
+            let mut st = self.lock_state();
+            st.suppressing_vanilla_f3 = true;
+        }
+        let mods = ClientModifiers::default();
+        let ok = host.inject_key("key.keyboard.f3", KeyAction::Press, mods)
+            && host.inject_key("key.keyboard.f3", KeyAction::Release, mods);
+        {
+            let mut st = self.lock_state();
+            st.suppressing_vanilla_f3 = false;
+        }
+        ok
     }
 }
 
@@ -137,31 +161,44 @@ impl Hooks for BetterF3Mod {
         if !host.on(MOD_ID) {
             return;
         }
-        let mut st = self.lock_state();
-        if st.config.general.disable_mod {
-            return;
-        }
-
-        if event.key == "key.keyboard.f3" {
-            match event.action {
-                KeyAction::Press => {
-                    st.f3_held = true;
-                    st.f3_chord_used = false;
-                }
-                KeyAction::Release => {
-                    let should_toggle = st.f3_held && !st.f3_chord_used && host.playing();
-                    st.f3_held = false;
-                    st.f3_chord_used = false;
-                    if should_toggle {
-                        let animated = st.config.general.enable_animations;
-                        st.animation.toggle(animated);
-                    }
-                }
-                KeyAction::Repeat => {}
+        let should_hide_vanilla = {
+            let mut st = self.lock_state();
+            if st.config.general.disable_mod || st.suppressing_vanilla_f3 {
+                return;
             }
-        } else if st.f3_held && matches!(event.action, KeyAction::Press) {
-            // Respect vanilla F3+<key> debug chords without toggling BetterF3 on F3 release.
-            st.f3_chord_used = true;
+
+            if event.key == "key.keyboard.f3" {
+                match event.action {
+                    KeyAction::Press => {
+                        st.f3_held = true;
+                        st.f3_chord_used = false;
+                        false
+                    }
+                    KeyAction::Release => {
+                        let should_toggle = st.f3_held && !st.f3_chord_used && host.playing();
+                        st.f3_held = false;
+                        st.f3_chord_used = false;
+                        if should_toggle {
+                            let animated = st.config.general.enable_animations;
+                            st.animation.toggle(animated);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    KeyAction::Repeat => false,
+                }
+            } else {
+                if st.f3_held && matches!(event.action, KeyAction::Press) {
+                    // Respect vanilla F3+<key> debug chords without toggling BetterF3 on F3 release.
+                    st.f3_chord_used = true;
+                }
+                false
+            }
+        };
+
+        if should_hide_vanilla && !self.hide_vanilla_debug_overlay(host) {
+            self.lock_state().pending_hide_vanilla_f3 = true;
         }
     }
 
@@ -169,42 +206,52 @@ impl Hooks for BetterF3Mod {
         if !host.on(MOD_ID) {
             return;
         }
-        let mut st = self.lock_state();
+        let pending_hide = {
+            let mut st = self.lock_state();
 
-        if !st.config_loaded && host.playing() {
-            let keys = st.setting_keys.clone();
-            let mut loaded = BetterF3Config::load_or_create(host);
-            loaded.apply_host_settings(host, &keys);
-            st.config = loaded;
-            st.config_loaded = true;
-        }
-
-        if st.config_loaded && !st.auto_f3_applied && host.playing() {
-            st.auto_f3_applied = true;
-            if st.config.general.auto_f3 && !st.config.general.disable_mod {
-                let animated = st.config.general.enable_animations;
-                st.animation.set_open(true, animated);
+            if !st.config_loaded && host.playing() {
+                let keys = st.setting_keys.clone();
+                let mut loaded = BetterF3Config::load_or_create(host);
+                loaded.apply_host_settings(host, &keys);
+                st.config = loaded;
+                st.config_loaded = true;
             }
-        }
 
-        let toggle_clicked = st
-            .toggle_key
-            .and_then(|key| key.consume_click(host).ok())
-            .unwrap_or(false);
-        if toggle_clicked && !st.config.general.disable_mod {
-            let animated = st.config.general.enable_animations;
-            st.animation.toggle(animated);
-        }
+            if st.config_loaded && !st.auto_f3_applied && host.playing() {
+                st.auto_f3_applied = true;
+                if st.config.general.auto_f3 && !st.config.general.disable_mod {
+                    let animated = st.config.general.enable_animations;
+                    st.animation.set_open(true, animated);
+                }
+            }
 
-        let reload_clicked = st
-            .reload_key
-            .and_then(|key| key.consume_click(host).ok())
-            .unwrap_or(false);
-        if reload_clicked {
-            let keys = st.setting_keys.clone();
-            let mut reloaded = BetterF3Config::load_or_create(host);
-            reloaded.apply_host_settings(host, &keys);
-            st.config = reloaded;
+            let toggle_clicked = st
+                .toggle_key
+                .and_then(|key| key.consume_click(host).ok())
+                .unwrap_or(false);
+            if toggle_clicked && !st.config.general.disable_mod {
+                let animated = st.config.general.enable_animations;
+                st.animation.toggle(animated);
+            }
+
+            let reload_clicked = st
+                .reload_key
+                .and_then(|key| key.consume_click(host).ok())
+                .unwrap_or(false);
+            if reload_clicked {
+                let keys = st.setting_keys.clone();
+                let mut reloaded = BetterF3Config::load_or_create(host);
+                reloaded.apply_host_settings(host, &keys);
+                st.config = reloaded;
+            }
+
+            let hide = st.pending_hide_vanilla_f3 && !st.config.general.disable_mod;
+            st.pending_hide_vanilla_f3 = false;
+            hide
+        };
+
+        if pending_hide {
+            let _ = self.hide_vanilla_debug_overlay(host);
         }
     }
 
