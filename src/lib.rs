@@ -1,0 +1,212 @@
+//! BetterF3 rewritten in Rust as a native client mod for Sunrise (Minecraft: Java Edition 26.3).
+//!
+//! Replaces the debug overlay with a customizable, colorful, modular HUD, configurable through
+//! Sunrise's Options > Mods screen and `config/betterf3.json`.
+
+mod animation;
+mod colors;
+mod config;
+mod modules;
+mod renderer;
+mod text;
+
+use std::sync::Mutex;
+
+use mod_api::{
+    self, ClientHost, ClientSetupEvent, ClientTickPostEvent, Flow, GuiLayer, GuiLayerDrawEvent,
+    GuiLayerPlacement, GuiLayerPreEvent, Hooks, InputKeyEvent, KeyAction, KeyConflictContext,
+    KeyRegistration, RegisterGuiLayersEvent, Registrar, RegistrationContext, SettingChangedEvent,
+};
+
+use crate::animation::SlideAnimation;
+use crate::config::BetterF3Config;
+use crate::modules::{HudSnapshot, build_columns};
+
+const MOD_ID: &str = "betterf3";
+const LAYER_ID: &str = "betterf3:debug_hud";
+const KEY_TOGGLE: &str = "toggle";
+const KEY_RELOAD: &str = "reload_config";
+
+#[derive(Default)]
+struct State {
+    config: BetterF3Config,
+    config_loaded: bool,
+    auto_f3_applied: bool,
+    animation: SlideAnimation,
+    /// Tracks whether F3 is currently held down.
+    f3_held: bool,
+    /// Tracks whether another key was pressed while F3 was held (F3+A, F3+G, F3+Q, etc.).
+    f3_chord_used: bool,
+}
+
+#[derive(Default)]
+struct BetterF3Mod {
+    state: Mutex<State>,
+}
+
+impl BetterF3Mod {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[mod_api::sunrise_mod]
+impl Hooks for BetterF3Mod {
+    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        BetterF3Config::register_settings(r);
+
+        r.register_key_mapping(
+            KeyRegistration::new(KEY_TOGGLE, "key.keyboard.unknown")
+                .label("key.betterf3.toggle")
+                .category("key.categories.betterf3")
+                .context(KeyConflictContext::InGame),
+        );
+        r.register_key_mapping(
+            KeyRegistration::new(KEY_RELOAD, "key.keyboard.unknown")
+                .label("key.betterf3.reload_config")
+                .category("key.categories.betterf3")
+                .context(KeyConflictContext::InGame),
+        );
+    }
+
+    fn register_gui_layers(
+        &self,
+        _context: &RegistrationContext,
+        event: &mut RegisterGuiLayersEvent,
+    ) {
+        event.layers.push(GuiLayer {
+            id: LAYER_ID.to_owned(),
+            placement: GuiLayerPlacement::AboveAll,
+        });
+    }
+
+    fn client_setup(&self, _host: &mut dyn ClientHost, _event: &mut ClientSetupEvent) {
+        // Config files and typed settings require world/game-dir access; loaded lazily on first tick.
+        let mut st = self.lock_state();
+        st.config_loaded = false;
+        st.auto_f3_applied = false;
+    }
+
+    fn setting_changed(&self, host: &mut dyn ClientHost, event: &mut SettingChangedEvent<'_>) {
+        if event.mod_id != MOD_ID {
+            return;
+        }
+        let mut st = self.lock_state();
+        st.config.apply_host_settings(host);
+        st.config.save(host);
+    }
+
+    fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
+        if !host.on(MOD_ID) {
+            return;
+        }
+        let mut st = self.lock_state();
+        if st.config.general.disable_mod {
+            return;
+        }
+
+        if event.key == "key.keyboard.f3" {
+            match event.action {
+                KeyAction::Press => {
+                    st.f3_held = true;
+                    st.f3_chord_used = false;
+                }
+                KeyAction::Release => {
+                    let should_toggle = st.f3_held && !st.f3_chord_used && host.playing();
+                    st.f3_held = false;
+                    st.f3_chord_used = false;
+                    if should_toggle {
+                        let animated = st.config.general.enable_animations;
+                        st.animation.toggle(animated);
+                    }
+                }
+                KeyAction::Repeat => {}
+            }
+        } else if st.f3_held && matches!(event.action, KeyAction::Press) {
+            // Respect vanilla F3+<key> debug chords without toggling BetterF3 on F3 release.
+            st.f3_chord_used = true;
+        }
+    }
+
+    fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
+        if !host.on(MOD_ID) {
+            return;
+        }
+        let mut st = self.lock_state();
+
+        if !st.config_loaded && host.playing() {
+            let mut loaded = BetterF3Config::load_or_create(host);
+            loaded.apply_host_settings(host);
+            st.config = loaded;
+            st.config_loaded = true;
+        }
+
+        if st.config_loaded && !st.auto_f3_applied && host.playing() {
+            st.auto_f3_applied = true;
+            if st.config.general.auto_f3 && !st.config.general.disable_mod {
+                let animated = st.config.general.enable_animations;
+                st.animation.set_open(true, animated);
+            }
+        }
+
+        if host.consume_click(MOD_ID, KEY_TOGGLE) && !st.config.general.disable_mod {
+            let animated = st.config.general.enable_animations;
+            st.animation.toggle(animated);
+        }
+
+        if host.consume_click(MOD_ID, KEY_RELOAD) {
+            let mut reloaded = BetterF3Config::load_or_create(host);
+            reloaded.apply_host_settings(host);
+            st.config = reloaded;
+        }
+    }
+
+    fn gui_layer_pre(&self, host: &dyn ClientHost, event: &mut GuiLayerPreEvent<'_>) -> Flow {
+        if !host.on(MOD_ID) {
+            return Flow::Continue;
+        }
+        let st = self.lock_state();
+        if st.config.general.disable_mod || !st.animation.is_visible() {
+            return Flow::Continue;
+        }
+        if event.layer == "minecraft:boss_overlay" && st.config.general.hide_bossbar {
+            return Flow::Cancel;
+        }
+        if event.layer == "minecraft:scoreboard_sidebar" && st.config.general.hide_sidebar {
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_>) {
+        if event.layer != LAYER_ID || !host.on(MOD_ID) {
+            return;
+        }
+        let (config, anim_offset) = {
+            let mut st = self.lock_state();
+            if st.config.general.disable_mod || !st.animation.is_visible() {
+                return;
+            }
+            let animated = st.config.general.enable_animations;
+            let speed = st.config.general.animation_speed;
+            let offset = st.animation.step(animated, speed);
+            if !st.animation.is_visible() {
+                return;
+            }
+            (st.config.clone(), offset)
+        };
+
+        let snapshot = HudSnapshot::capture(host, event.draw.size());
+        let (left, right) = build_columns(&config, &snapshot);
+        renderer::draw_hud(
+            host,
+            event.draw,
+            &config.general,
+            &left,
+            &right,
+            anim_offset,
+        );
+    }
+}
