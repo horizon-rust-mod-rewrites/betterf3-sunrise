@@ -1,14 +1,40 @@
 //! BetterF3 configuration model, JSON persistence, and Sunrise Options > Mods bindings.
 
 use std::collections::BTreeSet;
+use std::fs;
 
-use mod_api::{ClientHost, ConfigPath, Registrar, SettingSpec};
+use mod_api::{Host, Registrar, SettingKey, SettingSpec};
 use serde::{Deserialize, Serialize};
 
 use crate::colors;
 
 /// File name inside the game's `config/` directory (`config/betterf3.json`).
 pub const CONFIG_FILE_NAME: &str = "betterf3.json";
+
+/// Handles returned by `SettingsRegistrar::register_setting` during `Hooks::register`.
+#[derive(Clone, Default)]
+pub struct SettingKeys {
+    pub disable_mod: Option<SettingKey>,
+    pub auto_f3: Option<SettingKey>,
+    pub space_modules: Option<SettingKey>,
+    pub shadow_text: Option<SettingKey>,
+    pub enable_animations: Option<SettingKey>,
+    pub animation_speed: Option<SettingKey>,
+    pub font_scale: Option<SettingKey>,
+    pub background_color: Option<SettingKey>,
+    pub background_opacity: Option<SettingKey>,
+    pub hide_bossbar: Option<SettingKey>,
+    pub hide_sidebar: Option<SettingKey>,
+    pub modules: Vec<(ModuleKind, SettingKey)>,
+}
+
+impl SettingKeys {
+    fn module_key(&self, kind: ModuleKind) -> Option<SettingKey> {
+        self.modules
+            .iter()
+            .find_map(|&(k, key)| (k == kind).then_some(key))
+    }
+}
 
 /// General BetterF3 options, matching upstream `GeneralOptions`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -270,77 +296,127 @@ impl Default for BetterF3Config {
 }
 
 impl BetterF3Config {
-    /// Register BetterF3's Options > Mods settings during `Hooks::register`.
-    pub fn register_settings(r: &mut dyn Registrar) {
+    /// Register BetterF3's Options > Mods settings during `Hooks::register` and return their handles.
+    pub fn register_settings(r: &mut dyn Registrar) -> SettingKeys {
         let defaults = GeneralOptions::default();
-        let specs = [
-            SettingSpec::toggle("disable_mod", "config.betterf3.disable_mod", defaults.disable_mod)
-                .tooltip("config.betterf3.disable_mod.tooltip"),
-            SettingSpec::toggle("auto_f3", "config.betterf3.auto_f3", defaults.auto_f3)
-                .tooltip("config.betterf3.auto_f3.tooltip"),
-            SettingSpec::toggle(
-                "space_modules",
-                "config.betterf3.space_modules",
-                defaults.space_modules,
-            )
-            .tooltip("config.betterf3.space_modules.tooltip"),
-            SettingSpec::toggle("shadow_text", "config.betterf3.shadow_text", defaults.shadow_text)
-                .tooltip("config.betterf3.shadow_text.tooltip"),
-            SettingSpec::toggle(
-                "enable_animations",
-                "config.betterf3.enable_animations",
-                defaults.enable_animations,
-            )
-            .tooltip("config.betterf3.enable_animations.tooltip"),
-            SettingSpec::range(
-                "animation_speed",
-                "config.betterf3.animation_speed",
-                0.1,
-                5.0,
-                0.1,
-                defaults.animation_speed,
-            )
-            .tooltip("config.betterf3.animation_speed.tooltip"),
-            SettingSpec::range(
-                "font_scale",
-                "config.betterf3.font_scale",
-                0.5,
-                2.0,
-                0.1,
-                defaults.font_scale,
-            )
-            .tooltip("config.betterf3.font_scale.tooltip"),
-            SettingSpec::color(
-                "background_color",
-                "config.betterf3.background_color",
-                defaults.background_color,
-            )
-            .tooltip("config.betterf3.background_color.tooltip"),
-            SettingSpec::range(
-                "background_opacity",
-                "config.betterf3.background_opacity",
-                0.0,
-                1.0,
-                0.05,
-                defaults.background_opacity,
-            )
-            .tooltip("config.betterf3.background_opacity.tooltip"),
-            SettingSpec::toggle(
-                "hide_bossbar",
-                "config.betterf3.hide_bossbar",
-                defaults.hide_bossbar,
-            )
-            .tooltip("config.betterf3.hide_bossbar.tooltip"),
-            SettingSpec::toggle(
-                "hide_sidebar",
-                "config.betterf3.hide_sidebar",
-                defaults.hide_sidebar,
-            )
-            .tooltip("config.betterf3.hide_sidebar.tooltip"),
-        ];
-        for spec in specs {
-            let _ = r.register_setting(spec);
-        }
+        let mut keys = SettingKeys {
+            disable_mod: r
+                .register_setting(
+                    SettingSpec::toggle(
+                        "disable_mod",
+                        "config.betterf3.disable_mod",
+                        defaults.disable_mod,
+                    )
+                    .tooltip("config.betterf3.disable_mod.tooltip"),
+                )
+                .ok(),
+            auto_f3: r
+                .register_setting(
+                    SettingSpec::toggle("auto_f3", "config.betterf3.auto_f3", defaults.auto_f3)
+                        .tooltip("config.betterf3.auto_f3.tooltip"),
+                )
+                .ok(),
+            space_modules: r
+                .register_setting(
+                    SettingSpec::toggle(
+                        "space_modules",
+                        "config.betterf3.space_modules",
+                        defaults.space_modules,
+                    )
+                    .tooltip("config.betterf3.space_modules.tooltip"),
+                )
+                .ok(),
+            shadow_text: r
+                .register_setting(
+                    SettingSpec::toggle(
+                        "shadow_text",
+                        "config.betterf3.shadow_text",
+                        defaults.shadow_text,
+                    )
+                    .tooltip("config.betterf3.shadow_text.tooltip"),
+                )
+                .ok(),
+            enable_animations: r
+                .register_setting(
+                    SettingSpec::toggle(
+                        "enable_animations",
+                        "config.betterf3.enable_animations",
+                        defaults.enable_animations,
+                    )
+                    .tooltip("config.betterf3.enable_animations.tooltip"),
+                )
+                .ok(),
+            animation_speed: r
+                .register_setting(
+                    SettingSpec::range(
+                        "animation_speed",
+                        "config.betterf3.animation_speed",
+                        0.1,
+                        5.0,
+                        0.1,
+                        defaults.animation_speed,
+                    )
+                    .tooltip("config.betterf3.animation_speed.tooltip"),
+                )
+                .ok(),
+            font_scale: r
+                .register_setting(
+                    SettingSpec::range(
+                        "font_scale",
+                        "config.betterf3.font_scale",
+                        0.5,
+                        2.0,
+                        0.1,
+                        defaults.font_scale,
+                    )
+                    .tooltip("config.betterf3.font_scale.tooltip"),
+                )
+                .ok(),
+            background_color: r
+                .register_setting(
+                    SettingSpec::color(
+                        "background_color",
+                        "config.betterf3.background_color",
+                        defaults.background_color,
+                    )
+                    .tooltip("config.betterf3.background_color.tooltip"),
+                )
+                .ok(),
+            background_opacity: r
+                .register_setting(
+                    SettingSpec::range(
+                        "background_opacity",
+                        "config.betterf3.background_opacity",
+                        0.0,
+                        1.0,
+                        0.05,
+                        defaults.background_opacity,
+                    )
+                    .tooltip("config.betterf3.background_opacity.tooltip"),
+                )
+                .ok(),
+            hide_bossbar: r
+                .register_setting(
+                    SettingSpec::toggle(
+                        "hide_bossbar",
+                        "config.betterf3.hide_bossbar",
+                        defaults.hide_bossbar,
+                    )
+                    .tooltip("config.betterf3.hide_bossbar.tooltip"),
+                )
+                .ok(),
+            hide_sidebar: r
+                .register_setting(
+                    SettingSpec::toggle(
+                        "hide_sidebar",
+                        "config.betterf3.hide_sidebar",
+                        defaults.hide_sidebar,
+                    )
+                    .tooltip("config.betterf3.hide_sidebar.tooltip"),
+                )
+                .ok(),
+            modules: Vec::new(),
+        };
 
         let module_kinds = [
             ModuleKind::Minecraft,
@@ -357,45 +433,70 @@ impl BetterF3Config {
             ModuleKind::Target,
         ];
         for kind in module_kinds {
-            if let (Some(key), Some(label)) = (kind.setting_key(), kind.setting_label()) {
-                let _ = r.register_setting(SettingSpec::toggle(key, label, true));
+            if let (Some(key), Some(label)) = (kind.setting_key(), kind.setting_label())
+                && let Ok(handle) = r.register_setting(SettingSpec::toggle(key, label, true))
+            {
+                keys.modules.push((kind, handle));
             }
         }
+        keys
     }
 
     /// Overlay values currently chosen in Options > Mods onto this config.
-    pub fn apply_host_settings(&mut self, host: &dyn ClientHost) {
-        if let Some(v) = host.setting_bool("disable_mod") {
+    pub fn apply_host_settings(&mut self, host: &dyn Host, keys: &SettingKeys) {
+        if let Some(k) = keys.disable_mod
+            && let Ok(v) = host.setting_bool(k)
+        {
             self.general.disable_mod = v;
         }
-        if let Some(v) = host.setting_bool("auto_f3") {
+        if let Some(k) = keys.auto_f3
+            && let Ok(v) = host.setting_bool(k)
+        {
             self.general.auto_f3 = v;
         }
-        if let Some(v) = host.setting_bool("space_modules") {
+        if let Some(k) = keys.space_modules
+            && let Ok(v) = host.setting_bool(k)
+        {
             self.general.space_modules = v;
         }
-        if let Some(v) = host.setting_bool("shadow_text") {
+        if let Some(k) = keys.shadow_text
+            && let Ok(v) = host.setting_bool(k)
+        {
             self.general.shadow_text = v;
         }
-        if let Some(v) = host.setting_bool("enable_animations") {
+        if let Some(k) = keys.enable_animations
+            && let Ok(v) = host.setting_bool(k)
+        {
             self.general.enable_animations = v;
         }
-        if let Some(v) = host.setting_f64("animation_speed") {
+        if let Some(k) = keys.animation_speed
+            && let Ok(v) = host.setting_f64(k)
+        {
             self.general.animation_speed = v.clamp(0.1, 5.0);
         }
-        if let Some(v) = host.setting_f64("font_scale") {
+        if let Some(k) = keys.font_scale
+            && let Ok(v) = host.setting_f64(k)
+        {
             self.general.font_scale = v.clamp(0.5, 2.0);
         }
-        if let Some(v) = host.setting_color("background_color") {
+        if let Some(k) = keys.background_color
+            && let Ok(v) = host.setting_color(k)
+        {
             self.general.background_color = v & 0x00FF_FFFF;
         }
-        if let Some(v) = host.setting_f64("background_opacity") {
+        if let Some(k) = keys.background_opacity
+            && let Ok(v) = host.setting_f64(k)
+        {
             self.general.background_opacity = v.clamp(0.0, 1.0);
         }
-        if let Some(v) = host.setting_bool("hide_bossbar") {
+        if let Some(k) = keys.hide_bossbar
+            && let Ok(v) = host.setting_bool(k)
+        {
             self.general.hide_bossbar = v;
         }
-        if let Some(v) = host.setting_bool("hide_sidebar") {
+        if let Some(k) = keys.hide_sidebar
+            && let Ok(v) = host.setting_bool(k)
+        {
             self.general.hide_sidebar = v;
         }
 
@@ -404,8 +505,8 @@ impl BetterF3Config {
             .iter_mut()
             .chain(self.modules_right.iter_mut())
         {
-            if let Some(key) = module.kind.setting_key()
-                && let Some(enabled) = host.setting_bool(key)
+            if let Some(k) = keys.module_key(module.kind)
+                && let Ok(enabled) = host.setting_bool(k)
             {
                 module.enabled = enabled;
             }
@@ -413,12 +514,9 @@ impl BetterF3Config {
     }
 
     /// Load `config/betterf3.json` if present, or write defaults.
-    pub fn load_or_create(host: &dyn ClientHost) -> Self {
-        let Ok(path) = ConfigPath::new(CONFIG_FILE_NAME) else {
-            return Self::default();
-        };
-        let files = host.config_files();
-        if let Ok(bytes) = files.read(&path)
+    pub fn load_or_create(host: &dyn Host) -> Self {
+        let path = host.config_dir().join(CONFIG_FILE_NAME);
+        if let Ok(bytes) = fs::read(&path)
             && let Ok(parsed) = serde_json::from_slice::<Self>(&bytes)
         {
             return parsed;
@@ -429,12 +527,11 @@ impl BetterF3Config {
     }
 
     /// Persist this configuration to `config/betterf3.json`.
-    pub fn save(&self, host: &dyn ClientHost) {
-        let Ok(path) = ConfigPath::new(CONFIG_FILE_NAME) else {
-            return;
-        };
+    pub fn save(&self, host: &dyn Host) {
+        let dir = host.config_dir();
+        let _ = fs::create_dir_all(dir);
         if let Ok(bytes) = serde_json::to_vec_pretty(self) {
-            let _ = host.config_files().write(&path, &bytes);
+            let _ = fs::write(dir.join(CONFIG_FILE_NAME), bytes);
         }
     }
 }

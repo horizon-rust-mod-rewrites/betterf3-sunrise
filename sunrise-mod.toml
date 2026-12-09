@@ -1,6 +1,6 @@
 id = "betterf3"
 name = "BetterF3"
-version = "0.1.0"
+version = "0.1.1"
 description = "Replaces Minecraft's F3 debug screen with a customizable, colorful, modular HUD for Sunrise."
 authors = ["horizon-rust-mod-rewrites"]
 # A native mod: Rust in src/, compiled by `cargo sunrise-mod build` against the game build [native] pins, beside data/ and assets/.
@@ -8,4 +8,5 @@ side = "client"
 
 [native]
 game = "26.3"
-sunrise = "94256510f74e6843754e0a93fd9e4da7e45b1056"
+sunrise = "814d486a73389a36d02a4e5b1e04e43edd13a439"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

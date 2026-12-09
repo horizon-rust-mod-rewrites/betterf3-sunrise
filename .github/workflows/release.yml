@@ -57,6 +57,7 @@ jobs:
           TMPDIR=$(mktemp -d)
           cd "$TMPDIR"
           curl -fsSLO "$BASE/$RELEASE/$TOOL"
+          curl -fsSLO "$BASE/$RELEASE/surface.json"
           curl -fsSLO "$BASE/$RELEASE/SHA256SUMS"
           curl -fsSLO "$BASE/$RELEASE/SHA256SUMS.sig"
           printf 'horizon release %s\n' "$RELEASE" | cat - SHA256SUMS > message
@@ -68,8 +69,10 @@ jobs:
           done < SHA256SUMS.sig
           [ -n "$signed" ] || { echo "SHA256SUMS is not signed by Sunrise" >&2; exit 1; }
           grep " $TOOL\$" SHA256SUMS | sha256sum -c -
+          grep " surface.json\$" SHA256SUMS | sha256sum -c -
           tar -xJf "$TOOL"
           install -Dm755 cargo-sunrise-mod "$HOME/.local/bin/cargo-sunrise-mod"
+          install -Dm644 surface.json "$HOME/.local/share/sunrise-surface.json"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Check, test, and lint mod
@@ -81,9 +84,17 @@ jobs:
       - name: Build and verify .smod package
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
         run: |
           cargo sunrise-mod build
-          cargo sunrise-mod check target/sunrise-mod/betterf3.smod --kind native-mod
+          CHECK_DIR=$(mktemp -d)
+          mkdir -p "$CHECK_DIR/betterf3"
+          unzip -q target/sunrise-mod/betterf3.smod -d "$CHECK_DIR/betterf3"
+          printf '{"contract":2,"build":"%s","surface":"%s","mods":"%s"}\n' \
+            "$COMMIT" "$HOME/.local/share/sunrise-surface.json" "$CHECK_DIR" \
+            | cargo sunrise-mod native-check \
+            | tee native-check.json
+          grep -q '"kind":"made-for"' native-check.json
           mkdir -p dist
           cp target/sunrise-mod/betterf3.smod "dist/betterf3-${VERSION}.smod"
           (cd dist && sha256sum "betterf3-${VERSION}.smod" > SHA256SUMS)

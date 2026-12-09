@@ -10,16 +10,17 @@ mod modules;
 mod renderer;
 mod text;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use mod_api::{
-    self, ClientHost, ClientSetupEvent, ClientTickPostEvent, Flow, GuiLayer, GuiLayerDrawEvent,
-    GuiLayerPlacement, GuiLayerPreEvent, Hooks, InputKeyEvent, KeyAction, KeyConflictContext,
-    KeyRegistration, RegisterGuiLayersEvent, Registrar, RegistrationContext, SettingChangedEvent,
+    self, ClientHost, ClientSetupContext, ClientSetupEvent, ClientTickPostEvent, DrawContext, Flow,
+    GuiLayerPlacement, GuiLayerPreEvent, Hooks, Host, InputKeyEvent, KeyAction, KeyConflictContext,
+    KeyRegistration, ModKeyMappingRef, RegisterGuiLayersEvent, Registrar, RegistrationContext,
+    SettingChangedEvent,
 };
 
 use crate::animation::SlideAnimation;
-use crate::config::BetterF3Config;
+use crate::config::{BetterF3Config, SettingKeys};
 use crate::modules::{HudSnapshot, build_columns};
 
 const MOD_ID: &str = "betterf3";
@@ -30,9 +31,12 @@ const KEY_RELOAD: &str = "reload_config";
 #[derive(Default)]
 struct State {
     config: BetterF3Config,
+    setting_keys: SettingKeys,
     config_loaded: bool,
     auto_f3_applied: bool,
     animation: SlideAnimation,
+    toggle_key: Option<ModKeyMappingRef>,
+    reload_key: Option<ModKeyMappingRef>,
     /// Tracks whether F3 is currently held down.
     f3_held: bool,
     /// Tracks whether another key was pressed while F3 was held (F3+A, F3+G, F3+Q, etc.).
@@ -41,21 +45,26 @@ struct State {
 
 #[derive(Default)]
 struct BetterF3Mod {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 impl BetterF3Mod {
     fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock_state(&self.state)
     }
+}
+
+fn lock_state(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[mod_api::sunrise_mod]
 impl Hooks for BetterF3Mod {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
-        BetterF3Config::register_settings(r);
+        let keys = BetterF3Config::register_settings(r);
+        self.lock_state().setting_keys = keys;
 
         r.register_key_mapping(
             KeyRegistration::new(KEY_TOGGLE, "key.keyboard.unknown")
@@ -76,25 +85,51 @@ impl Hooks for BetterF3Mod {
         _context: &RegistrationContext,
         event: &mut RegisterGuiLayersEvent,
     ) {
-        event.layers.push(GuiLayer {
-            id: LAYER_ID.to_owned(),
-            placement: GuiLayerPlacement::AboveAll,
-        });
+        let state = Arc::clone(&self.state);
+        event.layers.register(
+            LAYER_ID.to_owned(),
+            GuiLayerPlacement::AboveAll,
+            Box::new(move |host: &dyn ClientHost, draw: &mut dyn DrawContext| {
+                if !host.on(MOD_ID) {
+                    return;
+                }
+                let (config, anim_offset) = {
+                    let mut st = lock_state(&state);
+                    if st.config.general.disable_mod || !st.animation.is_visible() {
+                        return;
+                    }
+                    let animated = st.config.general.enable_animations;
+                    let speed = st.config.general.animation_speed;
+                    let offset = st.animation.step(animated, speed);
+                    if !st.animation.is_visible() {
+                        return;
+                    }
+                    (st.config.clone(), offset)
+                };
+
+                let snapshot = HudSnapshot::capture(host, draw.size());
+                let (left, right) = build_columns(&config, &snapshot);
+                renderer::draw_hud(host, draw, &config.general, &left, &right, anim_offset);
+            }),
+        );
     }
 
-    fn client_setup(&self, _host: &mut dyn ClientHost, _event: &mut ClientSetupEvent) {
-        // Config files and typed settings require world/game-dir access; loaded lazily on first tick.
+    fn client_setup(&self, host: &mut dyn ClientSetupContext, _event: &mut ClientSetupEvent) {
         let mut st = self.lock_state();
+        st.toggle_key = host.mod_key_mapping(MOD_ID, KEY_TOGGLE).ok();
+        st.reload_key = host.mod_key_mapping(MOD_ID, KEY_RELOAD).ok();
+        // Config files and typed settings are loaded lazily on first playing tick.
         st.config_loaded = false;
         st.auto_f3_applied = false;
     }
 
-    fn setting_changed(&self, host: &mut dyn ClientHost, event: &mut SettingChangedEvent<'_>) {
+    fn setting_changed(&self, host: &dyn Host, event: &mut SettingChangedEvent<'_>) {
         if event.mod_id != MOD_ID {
             return;
         }
         let mut st = self.lock_state();
-        st.config.apply_host_settings(host);
+        let keys = st.setting_keys.clone();
+        st.config.apply_host_settings(host, &keys);
         st.config.save(host);
     }
 
@@ -137,8 +172,9 @@ impl Hooks for BetterF3Mod {
         let mut st = self.lock_state();
 
         if !st.config_loaded && host.playing() {
+            let keys = st.setting_keys.clone();
             let mut loaded = BetterF3Config::load_or_create(host);
-            loaded.apply_host_settings(host);
+            loaded.apply_host_settings(host, &keys);
             st.config = loaded;
             st.config_loaded = true;
         }
@@ -151,14 +187,23 @@ impl Hooks for BetterF3Mod {
             }
         }
 
-        if host.consume_click(MOD_ID, KEY_TOGGLE) && !st.config.general.disable_mod {
+        let toggle_clicked = st
+            .toggle_key
+            .and_then(|key| key.consume_click(host).ok())
+            .unwrap_or(false);
+        if toggle_clicked && !st.config.general.disable_mod {
             let animated = st.config.general.enable_animations;
             st.animation.toggle(animated);
         }
 
-        if host.consume_click(MOD_ID, KEY_RELOAD) {
+        let reload_clicked = st
+            .reload_key
+            .and_then(|key| key.consume_click(host).ok())
+            .unwrap_or(false);
+        if reload_clicked {
+            let keys = st.setting_keys.clone();
             let mut reloaded = BetterF3Config::load_or_create(host);
-            reloaded.apply_host_settings(host);
+            reloaded.apply_host_settings(host, &keys);
             st.config = reloaded;
         }
     }
@@ -178,35 +223,5 @@ impl Hooks for BetterF3Mod {
             return Flow::Cancel;
         }
         Flow::Continue
-    }
-
-    fn gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_>) {
-        if event.layer != LAYER_ID || !host.on(MOD_ID) {
-            return;
-        }
-        let (config, anim_offset) = {
-            let mut st = self.lock_state();
-            if st.config.general.disable_mod || !st.animation.is_visible() {
-                return;
-            }
-            let animated = st.config.general.enable_animations;
-            let speed = st.config.general.animation_speed;
-            let offset = st.animation.step(animated, speed);
-            if !st.animation.is_visible() {
-                return;
-            }
-            (st.config.clone(), offset)
-        };
-
-        let snapshot = HudSnapshot::capture(host, event.draw.size());
-        let (left, right) = build_columns(&config, &snapshot);
-        renderer::draw_hud(
-            host,
-            event.draw,
-            &config.general,
-            &left,
-            &right,
-            anim_offset,
-        );
     }
 }

@@ -80,7 +80,5 @@ fn draw_column(
 }
 
 fn measure_width(host: &dyn ClientHost, text: &str) -> f32 {
-    host.text_width(&Text::literal(text))
-        .map(|w| w as f32)
-        .unwrap_or_else(|_| (text.chars().count() as f32) * 6.0)
+    host.text_width(&Text::literal(text)) as f32
 }

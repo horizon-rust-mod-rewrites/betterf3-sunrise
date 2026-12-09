@@ -1,5 +1,6 @@
 //! BetterF3 debug modules: snapshot collection from `ClientHost` and pure line formatting.
 
+use std::ops::ControlFlow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mod_api::{
@@ -113,7 +114,14 @@ impl HudSnapshot {
         let session = host.client_session();
         let frame_stats = session.client_frame_stats();
         let server = session.client_server();
-        let tab_list = session.client_tab_list();
+        let online_players = session.client_tab_list().ok().flatten().map(|tab| {
+            let mut count = 0usize;
+            let _ = tab.visit_entries(&mut |_| {
+                count += 1;
+                ControlFlow::Continue(())
+            });
+            count
+        });
         let camera = host.camera();
         let cam_entity = host.camera_entity();
 
@@ -122,7 +130,7 @@ impl HudSnapshot {
             .or_else(|| camera.as_ref().map(|c| c.position))
             .unwrap_or([0.0, 0.0, 0.0]);
         let velocity = cam_entity
-            .and_then(|e| e.velocity(host))
+            .and_then(|e| e.delta_movement(host))
             .unwrap_or([0.0, 0.0, 0.0]);
         let (yaw, pitch) = cam_entity
             .and_then(|e| e.rotation(host))
@@ -132,11 +140,14 @@ impl HudSnapshot {
         let on_ground = cam_entity.and_then(|e| e.on_ground(host));
         let camera_entity_name = cam_entity.and_then(|e| {
             e.name(host)
-                .or_else(|| e.kind(host).map(|k| k.id(host)))
+                .or_else(|| e.kind(host).and_then(|k| k.id(host)).map(|id| id.to_string()))
         });
         let vehicle_name = cam_entity
             .and_then(|e| e.vehicle(host))
-            .and_then(|v| v.name(host).or_else(|| v.kind(host).map(|k| k.id(host))));
+            .and_then(|v| {
+                v.name(host)
+                    .or_else(|| v.kind(host).and_then(|k| k.id(host)).map(|id| id.to_string()))
+            });
 
         let block_pos = [
             position[0].floor() as i32,
@@ -149,12 +160,24 @@ impl HudSnapshot {
             .or_else(|| host.level(&dimension));
 
         let chunk_loaded = level.is_some_and(|lvl| lvl.is_loaded(host, block_pos));
-        let loaded_chunks = level
-            .and_then(|lvl| lvl.loaded_chunks(host))
-            .map(|chunks| chunks.len());
-        let forced_chunks = level
-            .and_then(|lvl| lvl.forced_chunks(host))
-            .map(|chunks| chunks.len());
+        let loaded_chunks = level.and_then(|lvl| {
+            let mut count = 0usize;
+            lvl.visit_loaded_chunks(host, &mut |_| {
+                count += 1;
+                ControlFlow::Continue(())
+            })
+            .ok()
+            .map(|_| count)
+        });
+        let forced_chunks = level.and_then(|lvl| {
+            let mut count = 0usize;
+            lvl.visit_forced_chunks(host, &mut |_| {
+                count += 1;
+                ControlFlow::Continue(())
+            })
+            .ok()
+            .map(|_| count)
+        });
         let sky_light = level.and_then(|lvl| lvl.brightness(host, LightLayer::Sky, block_pos));
         let block_light = level.and_then(|lvl| lvl.brightness(host, LightLayer::Block, block_pos));
         let biome = level.and_then(|lvl| lvl.client_biome(host, block_pos));
@@ -169,14 +192,32 @@ impl HudSnapshot {
             .and_then(|lvl| lvl.is_thundering(host))
             .unwrap_or(false);
 
-        let highest_world_surface = host
-            .client_surface_heights(&[(block_pos[0], block_pos[2])], Heightmap::WorldSurface)
-            .ok()
-            .and_then(|v| v.into_iter().next().flatten());
-        let highest_motion_blocking = host
-            .client_surface_heights(&[(block_pos[0], block_pos[2])], Heightmap::MotionBlocking)
-            .ok()
-            .and_then(|v| v.into_iter().next().flatten());
+        let highest_world_surface = level.and_then(|lvl| {
+            let mut height = None;
+            let _ = lvl.visit_surface_heights(
+                host,
+                &[(block_pos[0], block_pos[2])],
+                Heightmap::WorldSurface,
+                &mut |_, h| {
+                    height = h;
+                    ControlFlow::Break(())
+                },
+            );
+            height
+        });
+        let highest_motion_blocking = level.and_then(|lvl| {
+            let mut height = None;
+            let _ = lvl.visit_surface_heights(
+                host,
+                &[(block_pos[0], block_pos[2])],
+                Heightmap::MotionBlocking,
+                &mut |_, h| {
+                    height = h;
+                    ControlFlow::Break(())
+                },
+            );
+            height
+        });
 
         let day_time = host.clock().map(|c| c.day_time);
 
@@ -189,7 +230,8 @@ impl HudSnapshot {
                 let coords = [pos.x, pos.y, pos.z];
                 let serialized = host
                     .block_state_string(state)
-                    .unwrap_or_else(|| state.block().id(host));
+                    .or_else(|| state.block().id(host).map(|id| id.to_string()))
+                    .unwrap_or_else(|| "unknown".to_owned());
                 let (block_id, properties) = parse_block_state_string(&serialized);
                 target_block = Some(TargetBlockInfo {
                     pos: coords,
@@ -202,7 +244,11 @@ impl HudSnapshot {
                 {
                     target_fluid = Some(TargetFluidInfo {
                         pos: coords,
-                        fluid_id: fluid.fluid.id(host),
+                        fluid_id: fluid
+                            .fluid
+                            .id(host)
+                            .map(|id| id.to_string())
+                            .unwrap_or_else(|| "unknown".to_owned()),
                         source: fluid.is_source(),
                         falling: fluid.falling,
                         amount: fluid.amount,
@@ -212,7 +258,8 @@ impl HudSnapshot {
             Some(CrosshairTarget::Entity { entity, .. }) => {
                 let entity_type = entity
                     .kind(host)
-                    .map(|k| k.id(host))
+                    .and_then(|k| k.id(host))
+                    .map(|id| id.to_string())
                     .unwrap_or_else(|| "unknown".to_owned());
                 let name = entity.name(host).unwrap_or_else(|| entity_type.clone());
                 target_entity = Some(TargetEntityInfo { name, entity_type });
@@ -247,11 +294,11 @@ impl HudSnapshot {
             fov: gfx.fov,
             master_volume: audio.master_volume,
             integrated_server: server.as_ref().is_some_and(|s| s.integrated_local),
-            server_name: server.as_ref().and_then(|s| s.name.clone()),
-            server_address: server.as_ref().and_then(|s| s.address.clone()),
+            server_name: server.as_ref().and_then(|s| s.name.map(str::to_owned)),
+            server_address: server.as_ref().and_then(|s| s.address.map(str::to_owned)),
             latency_ms: session.client_latency(),
-            online_players: tab_list.map(|t| t.entries.len()),
-            language: session.client_language(),
+            online_players,
+            language: session.client_language().map(|s| s.to_string()),
             position,
             velocity,
             yaw,
