@@ -1,0 +1,122 @@
+name: Build & Release BetterF3 (.smod)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish a GitHub Release with the built .smod package"
+        type: boolean
+        default: true
+      tag:
+        description: "Release tag (leave blank to use v<version> from sunrise-mod.toml)"
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & Package .smod
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Sunrise link dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends libasound2-dev libudev-dev
+
+      - name: Read version and pinned Sunrise commit
+        id: meta
+        run: |
+          VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' sunrise-mod.toml | head -n 1)
+          COMMIT=$(sed -n 's/^sunrise = "\([0-9a-f]\{40\}\)"/\1/p' sunrise-mod.toml | head -n 1)
+          if [ -z "$VERSION" ] || [ -z "$COMMIT" ]; then
+            echo "Failed to read version or sunrise commit from sunrise-mod.toml" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Install signed cargo-sunrise-mod
+        env:
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -eu
+          RELEASE="sdk-$COMMIT"
+          BASE="https://github.com/sunrise-org/sunrise/releases/download"
+          KEY="r53xb3cuafGxZSicLz06KC+xXp9NJdPH8snNmXo5pAc="
+          TOOL="tool-x86_64-unknown-linux-gnu.tar.xz"
+          TMPDIR=$(mktemp -d)
+          cd "$TMPDIR"
+          curl -fsSLO "$BASE/$RELEASE/$TOOL"
+          curl -fsSLO "$BASE/$RELEASE/SHA256SUMS"
+          curl -fsSLO "$BASE/$RELEASE/SHA256SUMS.sig"
+          printf 'horizon release %s\n' "$RELEASE" | cat - SHA256SUMS > message
+          { printf '\060\052\060\005\006\003\053\145\160\003\041\000'; printf '%s' "$KEY" | openssl base64 -d -A; } > key.der
+          signed=
+          while read -r line || [ -n "$line" ]; do
+            printf '%s' "$line" | openssl base64 -d -A > signature
+            openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey key.der -in message -sigfile signature > /dev/null 2>&1 && signed=1
+          done < SHA256SUMS.sig
+          [ -n "$signed" ] || { echo "SHA256SUMS is not signed by Sunrise" >&2; exit 1; }
+          grep " $TOOL\$" SHA256SUMS | sha256sum -c -
+          tar -xJf "$TOOL"
+          install -Dm755 cargo-sunrise-mod "$HOME/.local/bin/cargo-sunrise-mod"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, and lint mod
+        run: |
+          cargo sunrise-mod check
+          cargo test --locked
+          cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build and verify .smod package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          cargo sunrise-mod build
+          cargo sunrise-mod check target/sunrise-mod/betterf3.smod --kind native-mod
+          mkdir -p dist
+          cp target/sunrise-mod/betterf3.smod "dist/betterf3-${VERSION}.smod"
+          (cd dist && sha256sum "betterf3-${VERSION}.smod" > SHA256SUMS)
+          ls -la dist
+
+      - name: Upload .smod artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: betterf3-${{ steps.meta.outputs.version }}-smod
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${VERSION}"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/betterf3-${VERSION}.smod" dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" "dist/betterf3-${VERSION}.smod" dist/SHA256SUMS \
+              --title "BetterF3 ${TAG}" \
+              --generate-notes
+          fi
