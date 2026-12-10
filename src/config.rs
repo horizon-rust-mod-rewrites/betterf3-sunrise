@@ -25,6 +25,8 @@ pub struct SettingKeys {
     pub background_opacity: Option<SettingKey>,
     pub hide_bossbar: Option<SettingKey>,
     pub hide_sidebar: Option<SettingKey>,
+    pub always_enable_tps: Option<SettingKey>,
+    pub always_enable_ping: Option<SettingKey>,
     pub modules: Vec<(ModuleKind, SettingKey)>,
 }
 
@@ -53,6 +55,8 @@ pub struct GeneralOptions {
     pub background_opacity: f64,
     pub hide_bossbar: bool,
     pub hide_sidebar: bool,
+    pub always_enable_tps: bool,
+    pub always_enable_ping: bool,
 }
 
 impl Default for GeneralOptions {
@@ -69,6 +73,8 @@ impl Default for GeneralOptions {
             background_opacity: colors::DEFAULT_BG_OPACITY,
             hide_bossbar: true,
             hide_sidebar: true,
+            always_enable_tps: false,
+            always_enable_ping: false,
         }
     }
 }
@@ -245,6 +251,9 @@ impl ModuleConfig {
             ModuleKind::System => {
                 cfg.name_color = colors::GOLD;
                 cfg.value_color = colors::AQUA;
+                cfg.color_high = Some(colors::RED);
+                cfg.color_med = Some(colors::YELLOW);
+                cfg.color_low = Some(colors::GREEN);
             }
             ModuleKind::Target => {
                 cfg.name_color = colors::DARK_GREEN;
@@ -415,6 +424,26 @@ impl BetterF3Config {
                     .tooltip("config.betterf3.hide_sidebar.tooltip"),
                 )
                 .ok(),
+            always_enable_tps: r
+                .register_setting(
+                    SettingSpec::toggle(
+                        "always_enable_tps",
+                        "config.betterf3.always_enable_tps",
+                        defaults.always_enable_tps,
+                    )
+                    .tooltip("config.betterf3.always_enable_tps.tooltip"),
+                )
+                .ok(),
+            always_enable_ping: r
+                .register_setting(
+                    SettingSpec::toggle(
+                        "always_enable_ping",
+                        "config.betterf3.always_enable_ping",
+                        defaults.always_enable_ping,
+                    )
+                    .tooltip("config.betterf3.always_enable_ping.tooltip"),
+                )
+                .ok(),
             modules: Vec::new(),
         };
 
@@ -499,6 +528,16 @@ impl BetterF3Config {
         {
             self.general.hide_sidebar = v;
         }
+        if let Some(k) = keys.always_enable_tps
+            && let Ok(v) = host.setting_bool(k)
+        {
+            self.general.always_enable_tps = v;
+        }
+        if let Some(k) = keys.always_enable_ping
+            && let Ok(v) = host.setting_bool(k)
+        {
+            self.general.always_enable_ping = v;
+        }
 
         for module in self
             .modules_left
@@ -557,6 +596,8 @@ mod tests {
         let mut cfg = BetterF3Config::default();
         cfg.general.font_scale = 1.25;
         cfg.general.space_modules = true;
+        cfg.general.always_enable_tps = true;
+        cfg.general.always_enable_ping = true;
         cfg.modules_left[4]
             .disabled_lines
             .insert("velocity".to_owned());

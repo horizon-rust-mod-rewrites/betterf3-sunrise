@@ -25,6 +25,10 @@
   "config.betterf3.hide_bossbar.tooltip": "Hides the bossbar overlay while BetterF3 is visible.",
   "config.betterf3.hide_sidebar": "Hide Sidebar",
   "config.betterf3.hide_sidebar.tooltip": "Hides the scoreboard sidebar while BetterF3 is visible.",
+  "config.betterf3.always_enable_tps": "Always Enable FPS/TPS Graph",
+  "config.betterf3.always_enable_tps.tooltip": "Automatically enables Sunrise's FPS/TPS chart while BetterF3 is open.",
+  "config.betterf3.always_enable_ping": "Always Enable Ping Graph",
+  "config.betterf3.always_enable_ping.tooltip": "Automatically enables Sunrise's network/ping chart while BetterF3 is open.",
 
   "config.betterf3.module.minecraft": "Module: Minecraft",
   "config.betterf3.module.fps": "Module: FPS",

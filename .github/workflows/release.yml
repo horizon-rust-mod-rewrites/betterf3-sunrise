@@ -54,10 +54,12 @@ jobs:
           BASE="https://github.com/sunrise-org/sunrise/releases/download"
           KEY="r53xb3cuafGxZSicLz06KC+xXp9NJdPH8snNmXo5pAc="
           TOOL="tool-x86_64-unknown-linux-gnu.tar.xz"
+          BUILD_DATA="build-data.tar.xz"
           TMPDIR=$(mktemp -d)
           cd "$TMPDIR"
           curl -fsSLO "$BASE/$RELEASE/$TOOL"
           curl -fsSLO "$BASE/$RELEASE/surface.json"
+          curl -fsSLO "$BASE/$RELEASE/$BUILD_DATA"
           curl -fsSLO "$BASE/$RELEASE/SHA256SUMS"
           curl -fsSLO "$BASE/$RELEASE/SHA256SUMS.sig"
           printf 'horizon release %s\n' "$RELEASE" | cat - SHA256SUMS > message
@@ -70,7 +72,10 @@ jobs:
           [ -n "$signed" ] || { echo "SHA256SUMS is not signed by Sunrise" >&2; exit 1; }
           grep " $TOOL\$" SHA256SUMS | sha256sum -c -
           grep " surface.json\$" SHA256SUMS | sha256sum -c -
+          grep " $BUILD_DATA\$" SHA256SUMS | sha256sum -c -
           tar -xJf "$TOOL"
+          mkdir -p "$HOME/.local/share/sunrise-build-data"
+          tar -xJf "$BUILD_DATA" -C "$HOME/.local/share/sunrise-build-data"
           install -Dm755 cargo-sunrise-mod "$HOME/.local/bin/cargo-sunrise-mod"
           install -Dm644 surface.json "$HOME/.local/share/sunrise-surface.json"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
@@ -90,8 +95,8 @@ jobs:
           CHECK_DIR=$(mktemp -d)
           mkdir -p "$CHECK_DIR/betterf3"
           unzip -q target/sunrise-mod/betterf3.smod -d "$CHECK_DIR/betterf3"
-          printf '{"contract":2,"build":"%s","surface":"%s","mods":"%s"}\n' \
-            "$COMMIT" "$HOME/.local/share/sunrise-surface.json" "$CHECK_DIR" \
+          printf '{"contract":2,"build":"%s","surface":"%s","build_data":"%s","mods":"%s"}\n' \
+            "$COMMIT" "$HOME/.local/share/sunrise-surface.json" "$HOME/.local/share/sunrise-build-data" "$CHECK_DIR" \
             | cargo sunrise-mod native-check \
             | tee native-check.json
           grep -q '"kind":"made-for"' native-check.json

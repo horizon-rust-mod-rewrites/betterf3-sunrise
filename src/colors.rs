@@ -40,6 +40,17 @@ pub const fn fps_color(fps: f32, high: u32, med: u32, low: u32) -> u32 {
     }
 }
 
+/// Select the BetterF3 memory usage color tier (`>= 90%` high/red, `>= 60%` med/yellow, `< 60%` low/green).
+pub const fn memory_color(percent: f64, high: u32, med: u32, low: u32) -> u32 {
+    if percent >= 90.0 {
+        high
+    } else if percent >= 60.0 {
+        med
+    } else {
+        low
+    }
+}
+
 /// Select the BetterF3 latency color tier (`< 60` green, `< 150` yellow, `>= 150` red).
 pub const fn ping_color(ms: u32) -> u32 {
     if ms < 60 {
@@ -68,6 +79,13 @@ mod tests {
         assert_eq!(fps_color(60.0, GREEN, YELLOW, RED), GREEN);
         assert_eq!(fps_color(35.0, GREEN, YELLOW, RED), YELLOW);
         assert_eq!(fps_color(15.0, GREEN, YELLOW, RED), RED);
+    }
+
+    #[test]
+    fn classifies_memory_colors() {
+        assert_eq!(memory_color(95.0, RED, YELLOW, GREEN), RED);
+        assert_eq!(memory_color(72.0, RED, YELLOW, GREEN), YELLOW);
+        assert_eq!(memory_color(40.0, RED, YELLOW, GREEN), GREEN);
     }
 
     #[test]

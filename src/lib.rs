@@ -1,22 +1,26 @@
 //! BetterF3 rewritten in Rust as a native client mod for Sunrise (Minecraft: Java Edition 26.3).
 //!
 //! Replaces the debug overlay with a customizable, colorful, modular HUD, configurable through
-//! Sunrise's Options > Mods screen and `config/betterf3.json`.
+//! Sunrise's Options > Mods screen and `config/betterf3.json`. Uses a minimal native mixin on
+//! `ClientGame::finish_render_frame` to bridge internal client telemetry (GPU, memory, chunk
+//! sections, particles, sounds, packets, server MSPT, reduced debug info, and debug charts) and
+//! keep vanilla's F3 text overlay suppressed.
 
 mod animation;
 mod colors;
 mod config;
 mod modules;
 mod renderer;
+pub mod telemetry;
 mod text;
 
 use std::sync::{Arc, Mutex};
 
 use mod_api::{
     self, ClientHost, ClientModifiers, ClientSetupContext, ClientSetupEvent, ClientTickPostEvent,
-    DrawContext, Flow, GuiLayerPlacement, GuiLayerPreEvent, Hooks, Host, InputKeyEvent, KeyAction,
-    KeyConflictContext, KeyRegistration, ModKeyMappingRef, RegisterGuiLayersEvent, Registrar,
-    RegistrationContext, SettingChangedEvent,
+    DrawContext, Flow, GuiLayerPlacement, GuiLayerPreEvent, Hooks, Host, HudMode, InputKeyEvent,
+    KeyAction, KeyConflictContext, KeyRegistration, ModKeyMappingRef, RegisterGuiLayersEvent,
+    Registrar, RegistrationContext, SettingChangedEvent,
 };
 
 use crate::animation::SlideAnimation;
@@ -45,6 +49,19 @@ struct State {
     suppressing_vanilla_f3: bool,
     /// Deferred flag if synthetic F3 injection needs to run on the next client tick.
     pending_hide_vanilla_f3: bool,
+}
+
+impl State {
+    /// Push current suppression and debug-chart preferences to the native mixin bridge.
+    fn sync_bridge_prefs(&self) {
+        telemetry::set_suppress_vanilla_debug(!self.config.general.disable_mod);
+        let active = !self.config.general.disable_mod && self.animation.is_visible();
+        telemetry::set_hud_chart_prefs(
+            active,
+            self.config.general.always_enable_tps,
+            self.config.general.always_enable_ping,
+        );
+    }
 }
 
 #[derive(Default)]
@@ -114,17 +131,19 @@ impl Hooks for BetterF3Mod {
             LAYER_ID.to_owned(),
             GuiLayerPlacement::AboveAll,
             Box::new(move |host: &dyn ClientHost, draw: &mut dyn DrawContext| {
-                if !host.on(MOD_ID) {
+                if !host.on(MOD_ID) || host.hud_mode() != HudMode::AllVisible {
                     return;
                 }
                 let (config, anim_offset) = {
                     let mut st = lock_state(&state);
                     if st.config.general.disable_mod || !st.animation.is_visible() {
+                        st.sync_bridge_prefs();
                         return;
                     }
                     let animated = st.config.general.enable_animations;
                     let speed = st.config.general.animation_speed;
                     let offset = st.animation.step(animated, speed);
+                    st.sync_bridge_prefs();
                     if !st.animation.is_visible() {
                         return;
                     }
@@ -145,6 +164,7 @@ impl Hooks for BetterF3Mod {
         // Config files and typed settings are loaded lazily on first playing tick.
         st.config_loaded = false;
         st.auto_f3_applied = false;
+        st.sync_bridge_prefs();
     }
 
     fn setting_changed(&self, host: &dyn Host, event: &mut SettingChangedEvent<'_>) {
@@ -155,6 +175,7 @@ impl Hooks for BetterF3Mod {
         let keys = st.setting_keys.clone();
         st.config.apply_host_settings(host, &keys);
         st.config.save(host);
+        st.sync_bridge_prefs();
     }
 
     fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
@@ -181,6 +202,7 @@ impl Hooks for BetterF3Mod {
                         if should_toggle {
                             let animated = st.config.general.enable_animations;
                             st.animation.toggle(animated);
+                            st.sync_bridge_prefs();
                             true
                         } else {
                             false
@@ -245,6 +267,8 @@ impl Hooks for BetterF3Mod {
                 st.config = reloaded;
             }
 
+            st.sync_bridge_prefs();
+
             let hide = st.pending_hide_vanilla_f3 && !st.config.general.disable_mod;
             st.pending_hide_vanilla_f3 = false;
             hide
@@ -256,7 +280,7 @@ impl Hooks for BetterF3Mod {
     }
 
     fn gui_layer_pre(&self, host: &dyn ClientHost, event: &mut GuiLayerPreEvent<'_>) -> Flow {
-        if !host.on(MOD_ID) {
+        if !host.on(MOD_ID) || host.hud_mode() != HudMode::AllVisible {
             return Flow::Continue;
         }
         let st = self.lock_state();

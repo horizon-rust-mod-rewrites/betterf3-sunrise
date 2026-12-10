@@ -1,14 +1,14 @@
-//! BetterF3 debug modules: snapshot collection from `ClientHost` and pure line formatting.
+//! BetterF3 debug modules: snapshot collection from `ClientHost` + native mixin telemetry
+//! and pure line formatting.
 
 use std::ops::ControlFlow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mod_api::{
-    CameraType, ClientHost, CrosshairTarget, Heightmap, LightLayer,
-};
+use mod_api::{CameraType, ClientHost, CrosshairTarget, Heightmap, LightLayer};
 
 use crate::colors;
 use crate::config::{BetterF3Config, ModuleConfig, ModuleKind};
+use crate::telemetry::{self, NativeTelemetry};
 use crate::text::{StyledLine, StyledSegment};
 
 /// A block targeted by the player's crosshair (or raycast).
@@ -62,9 +62,11 @@ pub struct HudSnapshot {
     pub biome_blend: i32,
     pub entity_distance: f32,
     pub fov: f32,
+    pub shader_pack_active: bool,
 
     // Audio options
     pub master_volume: f32,
+    pub ambient_mood: Option<f32>,
 
     // Server / session
     pub integrated_server: bool,
@@ -104,10 +106,13 @@ pub struct HudSnapshot {
     pub target_block: Option<TargetBlockInfo>,
     pub target_fluid: Option<TargetFluidInfo>,
     pub target_entity: Option<TargetEntityInfo>,
+
+    // Internal client telemetry bridged via native mixin
+    pub native: NativeTelemetry,
 }
 
 impl HudSnapshot {
-    /// Collect a fresh snapshot of client telemetry from Sunrise's `ClientHost`.
+    /// Collect a fresh snapshot of client telemetry from Sunrise's `ClientHost` and native bridge.
     pub fn capture(host: &dyn ClientHost, gui_size: [f32; 2]) -> Self {
         let gfx = host.graphics_options();
         let audio = host.audio_options();
@@ -124,6 +129,7 @@ impl HudSnapshot {
         });
         let camera = host.camera();
         let cam_entity = host.camera_entity();
+        let ambient_mood = host.local_player().and_then(|p| p.ambient_mood(host));
 
         let position = cam_entity
             .and_then(|e| e.position(host))
@@ -292,7 +298,9 @@ impl HudSnapshot {
             biome_blend: gfx.biome_blend,
             entity_distance: gfx.entity_distance,
             fov: gfx.fov,
+            shader_pack_active: host.shader_pack_active(),
             master_volume: audio.master_volume,
+            ambient_mood,
             integrated_server: server.as_ref().is_some_and(|s| s.integrated_local),
             server_name: server.as_ref().and_then(|s| s.name.map(str::to_owned)),
             server_address: server.as_ref().and_then(|s| s.address.map(str::to_owned)),
@@ -324,6 +332,7 @@ impl HudSnapshot {
             target_block,
             target_fluid,
             target_entity,
+            native: telemetry::snapshot(),
         }
     }
 }
@@ -364,6 +373,7 @@ fn build_column(
 
 /// Format all enabled lines for a single BetterF3 module.
 pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<StyledLine> {
+    let reduced = snap.native.reduced_debug_info;
     let mut lines = Vec::new();
     match module.kind {
         ModuleKind::Empty => {
@@ -410,6 +420,45 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
             }
         }
         ModuleKind::Graphics => {
+            if module.line_enabled("graphics")
+                && let Some(preset) = &snap.native.graphics_preset
+                && !preset.is_empty()
+            {
+                lines.push(StyledLine::kv(
+                    "Graphics",
+                    module.name_color,
+                    title_case_setting(preset),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("clouds")
+                && let Some(clouds) = &snap.native.clouds_setting
+                && !clouds.is_empty()
+            {
+                lines.push(StyledLine::kv(
+                    "Clouds",
+                    module.name_color,
+                    title_case_setting(clouds),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("shader") {
+                if let Some(pack) = &snap.native.shader_pack {
+                    lines.push(StyledLine::kv(
+                        "Shader",
+                        module.name_color,
+                        pack.clone(),
+                        module.value_color,
+                    ));
+                } else if snap.shader_pack_active {
+                    lines.push(StyledLine::kv(
+                        "Shader",
+                        module.name_color,
+                        "Active",
+                        module.value_color,
+                    ));
+                }
+            }
             if module.line_enabled("render_distance") {
                 lines.push(StyledLine::kv(
                     "Render Distance",
@@ -482,15 +531,53 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
                         None => "Integrated Server".to_owned(),
                     }
                 } else {
-                    snap.server_address
-                        .clone()
-                        .or_else(|| snap.server_name.clone())
-                        .unwrap_or_else(|| "Multiplayer".to_owned())
+                    match (&snap.server_address, &snap.native.remote_brand) {
+                        (Some(addr), Some(brand)) => format!("{addr} ({brand})"),
+                        (Some(addr), None) => addr.clone(),
+                        (None, Some(brand)) => brand.clone(),
+                        (None, None) => snap
+                            .server_name
+                            .clone()
+                            .unwrap_or_else(|| "Multiplayer".to_owned()),
+                    }
                 };
                 lines.push(StyledLine::kv(
                     "Server",
                     module.name_color,
                     label,
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("server_tick")
+                && let Some(mspt) = snap
+                    .native
+                    .integrated_tick_ms
+                    .or(snap.native.smoothed_tick_ms)
+            {
+                lines.push(StyledLine::kv(
+                    "Server Tick",
+                    module.name_color,
+                    format!("{mspt:.1} ms"),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("packets_sent")
+                && let Some(tx) = snap.native.packets_sent
+            {
+                lines.push(StyledLine::kv(
+                    "Packets Sent",
+                    module.name_color,
+                    format!("{tx:.0}/s"),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("packets_received")
+                && let Some(rx) = snap.native.packets_received
+            {
+                lines.push(StyledLine::kv(
+                    "Packets Received",
+                    module.name_color,
+                    format!("{rx:.0}/s"),
                     module.value_color,
                 ));
             }
@@ -526,6 +613,9 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
             }
         }
         ModuleKind::Coords => {
+            if reduced {
+                return lines;
+            }
             let cx_col = module.color_x.unwrap_or(colors::RED);
             let cy_col = module.color_y.unwrap_or(colors::GREEN);
             let cz_col = module.color_z.unwrap_or(colors::AQUA);
@@ -632,6 +722,9 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
             }
         }
         ModuleKind::Chunks => {
+            if reduced {
+                return lines;
+            }
             let bx = snap.position[0].floor() as i32;
             let bz = snap.position[2].floor() as i32;
             let chunk_x = bx >> 4;
@@ -639,6 +732,60 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
             let region_x = chunk_x >> 5;
             let region_z = chunk_z >> 5;
 
+            if module.line_enabled("chunk_sections")
+                && let Some(drawn) = snap.native.drawn_sections
+            {
+                let value = match snap.native.total_sections {
+                    Some(total) if total >= drawn && total > 0 => format!("{drawn} / {total}"),
+                    _ => drawn.to_string(),
+                };
+                lines.push(StyledLine::kv(
+                    "Chunk Sections",
+                    module.name_color,
+                    value,
+                    module.total_color.unwrap_or(colors::GOLD),
+                ));
+            }
+            if module.line_enabled("chunk_culling")
+                && let Some(cull) = snap.native.chunk_culling
+            {
+                let (txt, rgb) = if cull {
+                    ("Enabled", module.enabled_color.unwrap_or(colors::GREEN))
+                } else {
+                    ("Disabled", module.disabled_color.unwrap_or(colors::RED))
+                };
+                lines.push(StyledLine::kv("Chunk Culling", module.name_color, txt, rgb));
+            }
+            if module.line_enabled("pending_chunks")
+                && let Some(pending) = snap.native.pending_chunks
+            {
+                lines.push(StyledLine::kv(
+                    "Pending Chunks",
+                    module.name_color,
+                    pending.to_string(),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("pending_uploads")
+                && let Some(uploads) = snap.native.pending_uploads
+            {
+                lines.push(StyledLine::kv(
+                    "Pending Uploads",
+                    module.name_color,
+                    uploads.to_string(),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("client_chunk_cache")
+                && let Some(meshed) = snap.native.meshed_columns
+            {
+                lines.push(StyledLine::kv(
+                    "Client Chunk Cache",
+                    module.name_color,
+                    meshed.to_string(),
+                    module.total_color.unwrap_or(colors::GOLD),
+                ));
+            }
             if module.line_enabled("chunk_loaded") {
                 let (txt, rgb) = if snap.chunk_loaded {
                     ("Loaded", module.enabled_color.unwrap_or(colors::GREEN))
@@ -704,7 +851,8 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
                     module.value_color,
                 ));
             }
-            if module.line_enabled("light")
+            if !reduced
+                && module.line_enabled("light")
                 && let (Some(sky), Some(block)) = (snap.sky_light, snap.block_light)
             {
                 let total = sky.max(block);
@@ -715,7 +863,8 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
                     module.value_color,
                 ));
             }
-            if module.line_enabled("highest_block")
+            if !reduced
+                && module.line_enabled("highest_block")
                 && (snap.highest_world_surface.is_some() || snap.highest_motion_blocking.is_some())
             {
                 let ws = snap
@@ -733,7 +882,8 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
                     module.value_color,
                 ));
             }
-            if module.line_enabled("biome")
+            if !reduced
+                && module.line_enabled("biome")
                 && let Some(biome) = &snap.biome
             {
                 lines.push(StyledLine::kv(
@@ -743,7 +893,8 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
                     module.value_color,
                 ));
             }
-            if module.line_enabled("local_difficulty")
+            if !reduced
+                && module.line_enabled("local_difficulty")
                 && (snap.local_difficulty.is_some() || snap.difficulty_name.is_some())
             {
                 let diff_str = match (&snap.difficulty_name, snap.local_difficulty) {
@@ -796,6 +947,26 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
             }
         }
         ModuleKind::Entity => {
+            if module.line_enabled("particles")
+                && let Some(particles) = snap.native.active_particles
+            {
+                lines.push(StyledLine::kv(
+                    "Particles",
+                    module.name_color,
+                    particles.to_string(),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("entities")
+                && let Some(rendered) = snap.native.rendered_entities
+            {
+                lines.push(StyledLine::kv(
+                    "Entities",
+                    module.name_color,
+                    rendered.to_string(),
+                    module.total_color.unwrap_or(colors::GOLD),
+                ));
+            }
             if module.line_enabled("camera") {
                 let cam = match snap.camera_type {
                     CameraType::FirstPerson => "First Person",
@@ -841,6 +1012,40 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
             }
         }
         ModuleKind::Sound => {
+            if module.line_enabled("sounds")
+                && let (Some(used), Some(limit)) =
+                    (snap.native.sounds_used, snap.native.sounds_limit)
+            {
+                lines.push(StyledLine::kv(
+                    "Sounds",
+                    module.name_color,
+                    format!("{used} / {limit}"),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("ambient_sounds")
+                && let (Some(used), Some(limit)) = (
+                    snap.native.ambient_sounds_used,
+                    snap.native.ambient_sounds_limit,
+                )
+            {
+                lines.push(StyledLine::kv(
+                    "Ambient Sounds",
+                    module.name_color,
+                    format!("{used} / {limit}"),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("mood")
+                && let Some(mood) = snap.ambient_mood
+            {
+                lines.push(StyledLine::kv(
+                    "Mood",
+                    module.name_color,
+                    format!("{:.0}%", (mood * 100.0).clamp(0.0, 100.0)),
+                    module.value_color,
+                ));
+            }
             if module.line_enabled("master_volume") {
                 lines.push(StyledLine::kv(
                     "Master Volume",
@@ -851,6 +1056,32 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
             }
         }
         ModuleKind::Help => {
+            if module.line_enabled("fps_tps_new") && snap.native.available {
+                let (txt, rgb) = if snap.native.fps_chart_open {
+                    ("Shown", module.enabled_color.unwrap_or(colors::GREEN))
+                } else {
+                    ("Hidden", module.disabled_color.unwrap_or(colors::RED))
+                };
+                lines.push(StyledLine::kv(
+                    "FPS / TPS (F3+2)",
+                    module.name_color,
+                    txt,
+                    rgb,
+                ));
+            }
+            if module.line_enabled("ping") && snap.native.available {
+                let (txt, rgb) = if snap.native.network_chart_open {
+                    ("Shown", module.enabled_color.unwrap_or(colors::GREEN))
+                } else {
+                    ("Hidden", module.disabled_color.unwrap_or(colors::RED))
+                };
+                lines.push(StyledLine::kv(
+                    "Ping / Bandwidth (F3+3)",
+                    module.name_color,
+                    txt,
+                    rgb,
+                ));
+            }
             if module.line_enabled("help") {
                 lines.push(StyledLine::kv(
                     "BetterF3",
@@ -877,11 +1108,64 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
                     module.value_color,
                 ));
             }
+            if module.line_enabled("memory_usage")
+                && let (Some(used), Some(max)) = (
+                    snap.native.memory_used_bytes,
+                    snap.native.memory_max_bytes,
+                )
+                && max > 0
+            {
+                let pct = (used as f64 / max as f64) * 100.0;
+                let used_mb = bytes_to_mib(used);
+                let max_mb = bytes_to_mib(max);
+                let high = module.color_high.unwrap_or(colors::RED);
+                let med = module.color_med.unwrap_or(colors::YELLOW);
+                let low = module.color_low.unwrap_or(colors::GREEN);
+                let rgb = colors::memory_color(pct, high, med, low);
+                lines.push(StyledLine::kv(
+                    "Memory Usage",
+                    module.name_color,
+                    format!("{pct:.0}% {used_mb}/{max_mb} MB"),
+                    rgb,
+                ));
+            }
+            if module.line_enabled("allocated_memory")
+                && let (Some(alloc), Some(max)) = (
+                    snap.native.memory_allocated_bytes,
+                    snap.native.memory_max_bytes,
+                )
+                && max > 0
+            {
+                let pct = (alloc as f64 / max as f64) * 100.0;
+                let alloc_mb = bytes_to_mib(alloc);
+                lines.push(StyledLine::kv(
+                    "Allocated Memory",
+                    module.name_color,
+                    format!("{pct:.0}% {alloc_mb} MB"),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("allocation_rate")
+                && let Some(rate) = snap.native.allocation_rate_bytes_per_sec
+            {
+                let rate_mb = bytes_to_mib(rate.max(0) as u64);
+                lines.push(StyledLine::kv(
+                    "Allocation Rate",
+                    module.name_color,
+                    format!("{rate_mb} MB/s"),
+                    module.value_color,
+                ));
+            }
             if module.line_enabled("cpu") {
+                let cpu_label = snap
+                    .native
+                    .cpu_name
+                    .clone()
+                    .unwrap_or_else(|| format!("{} logical cores", snap.cpu_cores));
                 lines.push(StyledLine::kv(
                     "CPU",
                     module.name_color,
-                    format!("{} logical cores", snap.cpu_cores),
+                    cpu_label,
                     module.value_color,
                 ));
             }
@@ -895,6 +1179,49 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
                     module.value_color,
                 ));
             }
+            if module.line_enabled("gpu")
+                && let Some(gpu) = &snap.native.gpu_name
+                && !gpu.is_empty()
+            {
+                lines.push(StyledLine::kv(
+                    "GPU",
+                    module.name_color,
+                    gpu.clone(),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("gpu_utilization")
+                && let Some(util) = snap.native.gpu_utilization
+            {
+                lines.push(StyledLine::kv(
+                    "GPU Utilization",
+                    module.name_color,
+                    format!("{util:.0}%"),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("graphics_api")
+                && let Some(api) = &snap.native.gpu_backend
+                && !api.is_empty()
+            {
+                lines.push(StyledLine::kv(
+                    "Graphics API",
+                    module.name_color,
+                    api.clone(),
+                    module.value_color,
+                ));
+            }
+            if module.line_enabled("gpu_driver")
+                && let Some(driver) = &snap.native.gpu_driver
+                && !driver.is_empty()
+            {
+                lines.push(StyledLine::kv(
+                    "GPU Driver",
+                    module.name_color,
+                    driver.clone(),
+                    module.value_color,
+                ));
+            }
             if module.line_enabled("frames") {
                 lines.push(StyledLine::kv(
                     "Frames Rendered",
@@ -905,6 +1232,9 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
             }
         }
         ModuleKind::Target => {
+            if reduced {
+                return lines;
+            }
             if let Some(block) = &snap.target_block {
                 if module.line_enabled("targeted_block") {
                     lines.push(StyledLine::kv(
@@ -1002,6 +1332,18 @@ pub fn build_module_lines(module: &ModuleConfig, snap: &HudSnapshot) -> Vec<Styl
     lines
 }
 
+fn bytes_to_mib(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
+
+fn title_case_setting(raw: &str) -> String {
+    let mut chars = raw.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+    }
+}
+
 /// Parse a serialized block state string like `"minecraft:oak_stairs[facing=east,half=bottom]"`
 /// into `("minecraft:oak_stairs", vec![("facing", "east"), ("half", "bottom")])`.
 pub fn parse_block_state_string(serialized: &str) -> (String, Vec<(String, String)>) {
@@ -1084,7 +1426,9 @@ mod tests {
             biome_blend: 2,
             entity_distance: 1.0,
             fov: 90.0,
+            shader_pack_active: false,
             master_volume: 0.75,
+            ambient_mood: Some(0.42),
             integrated_server: true,
             server_name: Some("Survival".to_owned()),
             server_address: None,
@@ -1123,6 +1467,38 @@ mod tests {
             }),
             target_fluid: None,
             target_entity: None,
+            native: NativeTelemetry {
+                available: true,
+                cpu_name: Some("16x AMD Ryzen 7 7800X3D".to_owned()),
+                gpu_name: Some("NVIDIA GeForce RTX 4080".to_owned()),
+                gpu_backend: Some("Vulkan".to_owned()),
+                gpu_driver: Some("NVIDIA (555.99)".to_owned()),
+                gpu_utilization: Some(37.0),
+                memory_used_bytes: Some(2048 * 1024 * 1024),
+                memory_allocated_bytes: Some(3072 * 1024 * 1024),
+                memory_max_bytes: Some(8192 * 1024 * 1024),
+                allocation_rate_bytes_per_sec: Some(64 * 1024 * 1024),
+                drawn_sections: Some(128),
+                total_sections: Some(512),
+                chunk_culling: Some(true),
+                pending_chunks: Some(3),
+                pending_uploads: Some(1),
+                meshed_columns: Some(289),
+                rendered_entities: Some(42),
+                active_particles: Some(17),
+                sounds_used: Some(4),
+                sounds_limit: Some(247),
+                ambient_sounds_used: Some(1),
+                ambient_sounds_limit: Some(8),
+                packets_sent: Some(20.0),
+                packets_received: Some(45.0),
+                integrated_tick_ms: Some(4.2),
+                graphics_preset: Some("fancy".to_owned()),
+                clouds_setting: Some("fancy".to_owned()),
+                fps_chart_open: true,
+                network_chart_open: false,
+                ..NativeTelemetry::default()
+            },
         }
     }
 
@@ -1163,6 +1539,8 @@ mod tests {
         assert_eq!(coords[3].to_plain_string(), "Chunk: -2  4  2");
 
         let chunks = build_module_lines(&ModuleConfig::for_kind(ModuleKind::Chunks), &snap);
+        assert!(chunks.iter().any(|l| l.to_plain_string() == "Chunk Sections: 128 / 512"));
+        assert!(chunks.iter().any(|l| l.to_plain_string() == "Chunk Culling: Enabled"));
         assert!(chunks.iter().any(|l| l.to_plain_string() == "Region File: r.-1.0.mca"));
 
         let target = build_module_lines(&ModuleConfig::for_kind(ModuleKind::Target), &snap);
@@ -1171,6 +1549,28 @@ mod tests {
         assert_eq!(target[2].to_plain_string(), "facing: east");
         assert_eq!(target[3].to_plain_string(), "waterlogged: false");
         assert_eq!(target[3].segments[1].rgb, colors::RED);
+    }
+
+    #[test]
+    fn formats_native_mixin_telemetry_and_respects_reduced_debug_info() {
+        let mut snap = sample_snapshot();
+        let system = build_module_lines(&ModuleConfig::for_kind(ModuleKind::System), &snap);
+        assert!(system.iter().any(|l| l.to_plain_string() == "CPU: 16x AMD Ryzen 7 7800X3D"));
+        assert!(system.iter().any(|l| l.to_plain_string() == "GPU: NVIDIA GeForce RTX 4080"));
+        assert!(system.iter().any(|l| l.to_plain_string() == "Memory Usage: 25% 2048/8192 MB"));
+
+        let sound = build_module_lines(&ModuleConfig::for_kind(ModuleKind::Sound), &snap);
+        assert!(sound.iter().any(|l| l.to_plain_string() == "Sounds: 4 / 247"));
+        assert!(sound.iter().any(|l| l.to_plain_string() == "Ambient Sounds: 1 / 8"));
+        assert!(sound.iter().any(|l| l.to_plain_string() == "Mood: 42%"));
+
+        snap.native.reduced_debug_info = true;
+        assert!(build_module_lines(&ModuleConfig::for_kind(ModuleKind::Coords), &snap).is_empty());
+        assert!(build_module_lines(&ModuleConfig::for_kind(ModuleKind::Chunks), &snap).is_empty());
+        assert!(build_module_lines(&ModuleConfig::for_kind(ModuleKind::Target), &snap).is_empty());
+        let loc = build_module_lines(&ModuleConfig::for_kind(ModuleKind::Location), &snap);
+        assert!(!loc.iter().any(|l| l.to_plain_string().starts_with("Biome:")));
+        assert!(loc.iter().any(|l| l.to_plain_string().starts_with("Dimension:")));
     }
 
     #[test]
